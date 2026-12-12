@@ -101,4 +101,11 @@ export interface ClientPhoto {
   faceEmbeddings: number[][] | null;
   status: 'pending' | 'extracting' | 'generating' | 'ready' | 'uploading' | 'uploaded' | 'error';
   error: string | null;
+  /**
+   * Set with status 'error' when the browser could not read the file at all
+   * (DOMException NotReadableError: changed since it was selected, or locked by
+   * another program). Retrying the same reference cannot help; selecting the
+   * file again can — see addFiles in useUpload.ts.
+   */
+  unreadable?: boolean;
 }

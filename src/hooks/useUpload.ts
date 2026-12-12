@@ -130,6 +130,11 @@ export function useUpload({ maxPhotos, locale }: UseUploadOptions): UseUploadRet
   // Photos finished (either way) — drives the periodic timing log only.
   const completedCount = useRef(0);
 
+  // The latest list for addFiles, which must see failed entries even when
+  // several selections land within one render.
+  const photosRef = useRef<ClientPhoto[]>([]);
+  photosRef.current = photos;
+
   const processedCount = photos.filter(
     (p) => p.status === 'ready' || p.status === 'uploading' || p.status === 'uploaded'
   ).length;
@@ -385,6 +390,7 @@ export function useUpload({ maxPhotos, locale }: UseUploadOptions): UseUploadRet
       updatePhoto(photo.id, {
         status: 'error',
         error: message,
+        unreadable: (err as { name?: unknown } | null)?.name === 'NotReadableError',
       });
     } finally {
       activeCount.current--;
@@ -425,16 +431,47 @@ export function useUpload({ maxPhotos, locale }: UseUploadOptions): UseUploadRet
 
       // Drop files already in the list (or twice in this selection) before the
       // limit check, so duplicates never use up the allowance.
+      //
+      // Exception since 2026-12-12: a file matching an entry that FAILED takes
+      // that entry's place and is read again. Before, the failed entry kept its
+      // name|size key, so selecting the files again — the one thing that helps
+      // when the browser could not read them (NotReadableError: the file
+      // changed after it was selected, e.g. an export still running, or another
+      // program held it) — only produced "N duplicate files skipped". Seen
+      // 2026-12-11: 317 photos stuck that way, four retries in a row.
       const fileKey = (f: File) => `${f.name}|${f.size}`;
+      const failedByKey = new Map<string, ClientPhoto>();
+      for (const p of photosRef.current) {
+        if (p.status === 'error') failedByKey.set(fileKey(p.file), p);
+      }
       const uniqueFiles: File[] = [];
+      const replacements: ClientPhoto[] = [];
       for (const f of validFiles) {
         const k = fileKey(f);
+        const failed = failedByKey.get(k);
+        if (failed) {
+          failedByKey.delete(k); // once per selection
+          replacements.push({ ...failed, file: f, status: 'pending', error: null, unreadable: false });
+          continue;
+        }
         if (seenKeys.current.has(k)) continue;
         seenKeys.current.add(k);
         uniqueFiles.push(f);
       }
-      const duplicates = validFiles.length - uniqueFiles.length;
-      setNotice(duplicates > 0 ? t('duplicatesSkipped', { count: duplicates }) : null);
+      const duplicates = validFiles.length - uniqueFiles.length - replacements.length;
+      const notices: string[] = [];
+      if (replacements.length > 0) notices.push(t('failedReplaced', { count: replacements.length }));
+      if (duplicates > 0) notices.push(t('duplicatesSkipped', { count: duplicates }));
+      setNotice(notices.length > 0 ? notices.join(' ') : null);
+      if (replacements.length > 0) {
+        // Already counted against the allowance when first added.
+        const byId = new Map(replacements.map((r) => [r.id, r]));
+        photosRef.current = photosRef.current.map((p) => byId.get(p.id) ?? p);
+        setPhotos((prev) => prev.map((p) => byId.get(p.id) ?? p));
+        processingQueue.current.push(...replacements);
+        pumpPrefetch();
+        for (let i = 0; i < MAX_CONCURRENT; i++) processNext();
+      }
       if (uniqueFiles.length === 0) return;
 
       // Check limit against a synchronous counter, NOT against `photos.length`.
@@ -526,9 +563,11 @@ export function useUpload({ maxPhotos, locale }: UseUploadOptions): UseUploadRet
     setError(null);
     const failed = photos.filter((p) => p.status === 'error');
     if (failed.length === 0) return;
-    const reEnqueued = failed.map((p) => ({ ...p, status: 'pending' as const, error: null }));
+    const reEnqueued = failed.map((p) => ({ ...p, status: 'pending' as const, error: null, unreadable: false }));
     setPhotos((prev) =>
-      prev.map((p) => (p.status === 'error' ? { ...p, status: 'pending' as const, error: null } : p))
+      prev.map((p) =>
+        p.status === 'error' ? { ...p, status: 'pending' as const, error: null, unreadable: false } : p
+      )
     );
     processingQueue.current.push(...reEnqueued);
     pumpPrefetch();

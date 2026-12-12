@@ -13,7 +13,7 @@ import { DropboxImport } from '@/components/upload/DropboxImport';
 import { CloudIntentPlaceholder } from '@/components/upload/CloudIntentPlaceholder';
 import { PersonSetup } from '@/components/persons/PersonSetup';
 import { dropboxConfigured } from '@/lib/cloud/dropbox';
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import type { Tier } from '@/types/job';
 import { PRICING_PLANS, salesAreLive } from '@/types/pricing';
 import Link from 'next/link';
@@ -125,6 +125,8 @@ export default function UploadPage() {
   }, []);
   const [showDropbox, setShowDropbox] = useState(false);
   const [failedCopied, setFailedCopied] = useState(false);
+  // Hidden picker behind "select photos again" for unreadable files.
+  const reselectInputRef = useRef<HTMLInputElement>(null);
   const setPhotosFromUpload = usePhotoStore((s) => s.setPhotosFromUpload);
 
   const plan = PRICING_PLANS.find((p) => p.tier === currentTier)!;
@@ -139,6 +141,7 @@ export default function UploadPage() {
 
   const { photos, isProcessing, processedCount, totalCount, addFiles, removePhoto, retryFailed, failedCount, clearAll, error, notice, skippedNonImages } =
     useUpload({ maxPhotos, locale });
+  const unreadableCount = photos.filter((p) => p.status === 'error' && p.unreadable).length;
   // Keep the screen on while photos are being prepared — see useWakeLock.
   useWakeLock(isProcessing);
   // Photos exist only in this tab: ask before a reload/close throws them away.
@@ -387,13 +390,47 @@ export default function UploadPage() {
           <div className="mt-4 p-3 rounded-lg bg-amber-50 text-amber-800 text-sm dark:bg-amber-900/20 dark:text-amber-300">
             <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2">
               <span>{t('someFailed', { count: failedCount })}</span>
-              <button
-                onClick={retryFailed}
-                className="self-start sm:self-auto rounded-full bg-amber-600 px-4 py-1.5 text-xs font-semibold text-white hover:bg-amber-700 transition-colors"
-              >
-                {t('retryFailed', { count: failedCount })}
-              </button>
+              <div className="flex flex-wrap gap-2 self-start sm:self-auto">
+                {unreadableCount > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => reselectInputRef.current?.click()}
+                    className="rounded-full bg-amber-600 px-4 py-1.5 text-xs font-semibold text-white hover:bg-amber-700 transition-colors"
+                  >
+                    {t('reselectFailed')}
+                  </button>
+                )}
+                <button
+                  onClick={retryFailed}
+                  className={
+                    unreadableCount > 0
+                      ? 'rounded-full border border-amber-500 px-4 py-1.5 text-xs font-semibold text-amber-800 hover:bg-amber-100 dark:text-amber-200 dark:hover:bg-amber-900/40 transition-colors'
+                      : 'rounded-full bg-amber-600 px-4 py-1.5 text-xs font-semibold text-white hover:bg-amber-700 transition-colors'
+                  }
+                >
+                  {t('retryFailed', { count: failedCount })}
+                </button>
+              </div>
             </div>
+            {/* Since 2026-12-12: files the browser could not read at all
+                (NotReadableError) get their own explanation and a way out —
+                selecting them again replaces the failed entries (useUpload
+                addFiles); retrying the same reference cannot help. Seen
+                2026-12-11: 317 photos, four retries in a row. */}
+            {unreadableCount > 0 && (
+              <p className="mt-2 leading-relaxed">{t('unreadableExplain', { count: unreadableCount })}</p>
+            )}
+            <input
+              ref={reselectInputRef}
+              type="file"
+              accept="image/jpeg,image/png,image/heic,image/heif,image/webp,.jpg,.jpeg,.png,.heic,.heif,.webp"
+              multiple
+              className="hidden"
+              onChange={(e) => {
+                if (e.target.files && e.target.files.length > 0) addFiles(e.target.files);
+                e.target.value = '';
+              }}
+            />
             {/* By file name, so the owner can find them in the folder: files that
                 cannot be read (damaged, unsupported) usually show no preview in
                 the file manager either. The browser's own reason is the tooltip. */}
