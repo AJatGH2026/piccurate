@@ -108,4 +108,14 @@ export interface ClientPhoto {
    * file again can — see addFiles in useUpload.ts.
    */
   unreadable?: boolean;
+  /**
+   * Chrome/Edge on a computer: a handle to the file on disk (see
+   * utils/fileHandles.ts), so a retry can read the CURRENT file instead of the
+   * snapshot taken at selection. Absent in every other browser.
+   */
+  handle?: FileSystemFileHandle | null;
+  /** Automatic re-reads after NotReadableError so far (useUpload). */
+  unreadableTries?: number;
+  /** An automatic re-read is scheduled — shown as "waiting", not as failed. */
+  waiting?: boolean;
 }

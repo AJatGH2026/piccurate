@@ -141,7 +141,19 @@ export default function UploadPage() {
 
   const { photos, isProcessing, processedCount, totalCount, addFiles, removePhoto, retryFailed, failedCount, clearAll, error, notice, skippedNonImages } =
     useUpload({ maxPhotos, locale });
-  const unreadableCount = photos.filter((p) => p.status === 'error' && p.unreadable).length;
+  // Development only: lets an automated test hand over files together with
+  // file handles, which no script can obtain through the OS dialog. Not part
+  // of a production build (NODE_ENV is inlined there as "production").
+  useEffect(() => {
+    if (process.env.NODE_ENV !== 'development') return;
+    (window as unknown as { __uploadTest?: unknown }).__uploadTest = { addFiles };
+  }, [addFiles]);
+
+  // Failed photos, split by what the user can do about them (see the notices).
+  const waitingCount = photos.filter((p) => p.status === 'error' && p.waiting).length;
+  const finalFailed = photos.filter((p) => p.status === 'error' && !p.waiting);
+  const finalUnreadable = finalFailed.filter((p) => p.unreadable).length;
+  const needsReselect = finalFailed.some((p) => p.unreadable && !p.handle);
   // Keep the screen on while photos are being prepared — see useWakeLock.
   useWakeLock(isProcessing);
   // Photos exist only in this tab: ask before a reload/close throws them away.
@@ -385,40 +397,51 @@ export default function UploadPage() {
           pendingEmbeddings={embeddingsPending}
         />
 
-        {/* Failed-conversion notice + retry (only the failed ones) */}
-        {failedCount > 0 && !isProcessing && (
+        {/* Photos waiting for an automatic re-read (NotReadableError — another
+            program still writing or holding them; useUpload). A calm note, not
+            an error: in Chrome/Edge they usually go through by themselves. */}
+        {waitingCount > 0 && (
+          <div className="mt-4 p-3 rounded-lg bg-indigo-50 text-indigo-900 text-sm leading-relaxed dark:bg-indigo-900/20 dark:text-indigo-200">
+            {t('unreadableWaiting', { count: waitingCount })}
+          </div>
+        )}
+
+        {/* Photos that finally failed. ONE button, chosen by the app (product
+            owner, 2026-12-12: users must not have to tell the cases apart, and
+            must never be asked to re-collect photos from several folders when
+            it can be avoided):
+            - "retry" whenever it can help — always in Chrome/Edge, where a
+              retry reads the file as it is on disk now (utils/fileHandles.ts);
+            - "select again" only where retrying cannot help: a browser without
+              file handles and a file it could not read. Selecting again
+              replaces the failed entries (useUpload addFiles). */}
+        {finalFailed.length > 0 && !isProcessing && (
           <div className="mt-4 p-3 rounded-lg bg-amber-50 text-amber-800 text-sm dark:bg-amber-900/20 dark:text-amber-300">
             <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2">
-              <span>{t('someFailed', { count: failedCount })}</span>
-              <div className="flex flex-wrap gap-2 self-start sm:self-auto">
-                {unreadableCount > 0 && (
-                  <button
-                    type="button"
-                    onClick={() => reselectInputRef.current?.click()}
-                    className="rounded-full bg-amber-600 px-4 py-1.5 text-xs font-semibold text-white hover:bg-amber-700 transition-colors"
-                  >
-                    {t('reselectFailed')}
-                  </button>
-                )}
+              <span>{t('someFailed', { count: finalFailed.length })}</span>
+              {needsReselect ? (
+                <button
+                  type="button"
+                  onClick={() => reselectInputRef.current?.click()}
+                  className="self-start sm:self-auto rounded-full bg-amber-600 px-4 py-1.5 text-xs font-semibold text-white hover:bg-amber-700 transition-colors"
+                >
+                  {t('reselectFailed')}
+                </button>
+              ) : (
                 <button
                   onClick={retryFailed}
-                  className={
-                    unreadableCount > 0
-                      ? 'rounded-full border border-amber-500 px-4 py-1.5 text-xs font-semibold text-amber-800 hover:bg-amber-100 dark:text-amber-200 dark:hover:bg-amber-900/40 transition-colors'
-                      : 'rounded-full bg-amber-600 px-4 py-1.5 text-xs font-semibold text-white hover:bg-amber-700 transition-colors'
-                  }
+                  className="self-start sm:self-auto rounded-full bg-amber-600 px-4 py-1.5 text-xs font-semibold text-white hover:bg-amber-700 transition-colors"
                 >
-                  {t('retryFailed', { count: failedCount })}
+                  {t('retryFailed', { count: finalFailed.length })}
                 </button>
-              </div>
+              )}
             </div>
-            {/* Since 2026-12-12: files the browser could not read at all
-                (NotReadableError) get their own explanation and a way out —
-                selecting them again replaces the failed entries (useUpload
-                addFiles); retrying the same reference cannot help. Seen
-                2026-12-11: 317 photos, four retries in a row. */}
-            {unreadableCount > 0 && (
-              <p className="mt-2 leading-relaxed">{t('unreadableExplain', { count: unreadableCount })}</p>
+            {finalUnreadable > 0 && (
+              <p className="mt-2 leading-relaxed">
+                {needsReselect
+                  ? t('unreadableExplain', { count: finalUnreadable })
+                  : t('unreadableFinal', { count: finalUnreadable })}
+              </p>
             )}
             <input
               ref={reselectInputRef}
@@ -431,28 +454,23 @@ export default function UploadPage() {
                 e.target.value = '';
               }}
             />
-            {/* By file name, so the owner can find them in the folder: files that
-                cannot be read (damaged, unsupported) usually show no preview in
-                the file manager either. The browser's own reason is the tooltip. */}
+            {/* By file name, so the owner can find them in the folder. The
+                browser's own reason is the tooltip. */}
             <details className="mt-2">
               <summary className="cursor-pointer underline">{t('failedShow')}</summary>
               <ul className="mt-2 max-h-60 overflow-auto font-mono text-xs">
-                {photos
-                  .filter((p) => p.status === 'error')
-                  .map((p) => (
-                    <li key={p.id} title={p.error ?? undefined}>
-                      {p.filename}
-                    </li>
-                  ))}
+                {finalFailed.map((p) => (
+                  <li key={p.id} title={p.error ?? undefined}>
+                    {p.filename}
+                  </li>
+                ))}
               </ul>
               <button
                 type="button"
                 className="mt-2 rounded-full border border-amber-400 px-3 py-1 text-xs"
                 onClick={() => {
                   try {
-                    void navigator.clipboard.writeText(
-                      photos.filter((p) => p.status === 'error').map((p) => p.filename).join('\n')
-                    );
+                    void navigator.clipboard.writeText(finalFailed.map((p) => p.filename).join('\n'));
                     setFailedCopied(true);
                   } catch {
                     /* clipboard blocked — the list is selectable on screen */

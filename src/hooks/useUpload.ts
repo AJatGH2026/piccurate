@@ -12,6 +12,7 @@ import { detectFaces, preloadFaceDetector } from '@/utils/faceDetection';
 import { computeFaceEmbedding, preloadFaceEmbedder } from '@/utils/faceEmbedding';
 import { usePhotoStore } from '@/hooks/usePhotoStore';
 import { isMobileDevice } from '@/utils/device';
+import { freshFile } from '@/utils/fileHandles';
 import { trackEv, mark, msSince, takeMark, photoCountBucket } from '@/lib/events-client';
 import {
   timePhase,
@@ -79,6 +80,21 @@ async function preparePhoto(file: File, forFaceSearch: boolean): Promise<Prepare
   return { kind, heicJpeg, forFaceSearch };
 }
 
+// Automatic re-reads of a file the browser could not read (NotReadableError —
+// changed since selection or held by another program, typically an export or
+// sync still running). With a file handle (Chrome/Edge, utils/fileHandles.ts)
+// each try reads the file as it is on disk now, so the photo goes through by
+// itself once the other program is done: about 5 minutes of tries. Without a
+// handle a retry can only help when the lock was brief, so one try.
+const UNREADABLE_RETRY_FIRST_MS = 20_000;
+const UNREADABLE_RETRY_MS = 30_000;
+const UNREADABLE_MAX_TRIES_WITH_HANDLE = 10;
+const UNREADABLE_MAX_TRIES_WITHOUT_HANDLE = 1;
+
+function isNotReadable(err: unknown): boolean {
+  return (err as { name?: unknown } | null)?.name === 'NotReadableError';
+}
+
 function wantFaceSearch(): boolean {
   return usePhotoStore.getState().persons.length > 0;
 }
@@ -93,7 +109,7 @@ interface UseUploadReturn {
   isProcessing: boolean;
   processedCount: number;
   totalCount: number;
-  addFiles: (files: FileList | File[]) => void;
+  addFiles: (files: FileList | File[], handles?: (FileSystemFileHandle | null)[]) => void;
   removePhoto: (id: string) => void;
   retryFailed: () => void;
   failedCount: number;
@@ -129,11 +145,20 @@ export function useUpload({ maxPhotos, locale }: UseUploadOptions): UseUploadRet
   const acceptedCount = useRef(0);
   // Photos finished (either way) — drives the periodic timing log only.
   const completedCount = useRef(0);
+  // Pending automatic re-reads of unreadable files, cleared on "remove all"
+  // and when the page goes away.
+  const retryTimers = useRef<Set<ReturnType<typeof setTimeout>>>(new Set());
+  // Set after processNext exists (it is called from inside processNext).
+  const scheduleUnreadableRetry = useRef<(id: string, tries: number) => void>(() => {});
 
   // The latest list for addFiles, which must see failed entries even when
   // several selections land within one render.
+  // Synced after each render (not during it — React's rules); addFiles and
+  // the retries also update it directly when they change the list.
   const photosRef = useRef<ClientPhoto[]>([]);
-  photosRef.current = photos;
+  useEffect(() => {
+    photosRef.current = photos;
+  }, [photos]);
 
   const processedCount = photos.filter(
     (p) => p.status === 'ready' || p.status === 'uploading' || p.status === 'uploaded'
@@ -387,11 +412,18 @@ export function useUpload({ maxPhotos, locale }: UseUploadOptions): UseUploadRet
       // Counted per run (phase + error name, never the message) so a run where
       // photos fail shows up in /admin/stats — see utils/upload-timing.ts.
       recordFailure('photo', err);
+      const unreadable = isNotReadable(err);
+      const tries = unreadable ? (photo.unreadableTries ?? 0) + 1 : 0;
+      const maxTries = photo.handle ? UNREADABLE_MAX_TRIES_WITH_HANDLE : UNREADABLE_MAX_TRIES_WITHOUT_HANDLE;
+      const waiting = unreadable && tries <= maxTries;
       updatePhoto(photo.id, {
         status: 'error',
         error: message,
-        unreadable: (err as { name?: unknown } | null)?.name === 'NotReadableError',
+        unreadable,
+        unreadableTries: tries,
+        waiting,
       });
+      if (waiting) scheduleUnreadableRetry.current(photo.id, tries);
     } finally {
       activeCount.current--;
       // Report as we go, so a run someone abandons half way through still says
@@ -405,9 +437,12 @@ export function useUpload({ maxPhotos, locale }: UseUploadOptions): UseUploadRet
   }, [updatePhoto, pumpPrefetch]);
 
   const addFiles = useCallback(
-    (files: FileList | File[]) => {
+    (files: FileList | File[], handles?: (FileSystemFileHandle | null)[]) => {
       setError(null);
       const fileArray = Array.from(files);
+      // File → its handle (Chrome/Edge only; see utils/fileHandles.ts).
+      const handleOf = new Map<File, FileSystemFileHandle>();
+      if (handles) fileArray.forEach((f, i) => { const h = handles[i]; if (h) handleOf.set(f, h); });
 
       // Filter to accepted types
       const validFiles = fileArray.filter((f) => {
@@ -451,7 +486,16 @@ export function useUpload({ maxPhotos, locale }: UseUploadOptions): UseUploadRet
         const failed = failedByKey.get(k);
         if (failed) {
           failedByKey.delete(k); // once per selection
-          replacements.push({ ...failed, file: f, status: 'pending', error: null, unreadable: false });
+          replacements.push({
+            ...failed,
+            file: f,
+            handle: handleOf.get(f) ?? failed.handle ?? null,
+            status: 'pending',
+            error: null,
+            unreadable: false,
+            unreadableTries: 0,
+            waiting: false,
+          });
           continue;
         }
         if (seenKeys.current.has(k)) continue;
@@ -461,7 +505,15 @@ export function useUpload({ maxPhotos, locale }: UseUploadOptions): UseUploadRet
       const duplicates = validFiles.length - uniqueFiles.length - replacements.length;
       const notices: string[] = [];
       if (replacements.length > 0) notices.push(t('failedReplaced', { count: replacements.length }));
-      if (duplicates > 0) notices.push(t('duplicatesSkipped', { count: duplicates }));
+      // After a re-selection most "duplicates" are simply the photos that were
+      // fine all along — say so, rather than "N duplicates skipped".
+      if (duplicates > 0) {
+        notices.push(
+          replacements.length > 0
+            ? t('alreadyDoneSkipped', { count: duplicates })
+            : t('duplicatesSkipped', { count: duplicates })
+        );
+      }
       setNotice(notices.length > 0 ? notices.join(' ') : null);
       if (replacements.length > 0) {
         // Already counted against the allowance when first added.
@@ -512,6 +564,7 @@ export function useUpload({ maxPhotos, locale }: UseUploadOptions): UseUploadRet
         faceEmbeddings: null,
         status: 'pending' as const,
         error: null,
+        handle: handleOf.get(file) ?? null,
       }));
 
       acceptedCount.current += newPhotos.length;
@@ -559,22 +612,64 @@ export function useUpload({ maxPhotos, locale }: UseUploadOptions): UseUploadRet
   // Re-process only the photos that failed (e.g. a flaky HEIC conversion).
   // Resets them to 'pending' and re-enqueues just those — successful photos
   // are untouched.
+  // Re-process the photos that failed. With a file handle the CURRENT file is
+  // read (it may have changed since the selection — that is what made it
+  // unreadable); otherwise the same snapshot is tried again, which helps after
+  // a flaky conversion or a brief lock.
   const retryFailed = useCallback(() => {
     setError(null);
-    const failed = photos.filter((p) => p.status === 'error');
+    const failed = photosRef.current.filter((p) => p.status === 'error');
     if (failed.length === 0) return;
-    const reEnqueued = failed.map((p) => ({ ...p, status: 'pending' as const, error: null, unreadable: false }));
-    setPhotos((prev) =>
-      prev.map((p) =>
-        p.status === 'error' ? { ...p, status: 'pending' as const, error: null, unreadable: false } : p
-      )
-    );
-    processingQueue.current.push(...reEnqueued);
-    pumpPrefetch();
-    for (let i = 0; i < MAX_CONCURRENT; i++) {
+    void (async () => {
+      const refreshed = await Promise.all(
+        failed.map(async (p) => {
+          const file = p.handle ? (await freshFile(p.handle)) ?? p.file : p.file;
+          return { ...p, file, status: 'pending' as const, error: null, unreadable: false, unreadableTries: 0, waiting: false };
+        })
+      );
+      const byId = new Map(refreshed.map((r) => [r.id, r]));
+      setPhotos((prev) => prev.map((p) => (p.status === 'error' && byId.has(p.id) ? byId.get(p.id)! : p)));
+      processingQueue.current.push(...refreshed);
+      pumpPrefetch();
+      for (let i = 0; i < MAX_CONCURRENT; i++) processNext();
+    })();
+  }, [processNext, pumpPrefetch]);
+
+  // One automatic re-read of a photo that failed with NotReadableError.
+  // Kept in a ref (assigned after render) because processNext calls it.
+  const scheduleRetryImpl = useCallback((id: string, tries: number) => {
+    const delay = tries <= 1 ? UNREADABLE_RETRY_FIRST_MS : UNREADABLE_RETRY_MS;
+    const timer = setTimeout(async () => {
+      retryTimers.current.delete(timer);
+      const p = photosRef.current.find((x) => x.id === id);
+      // Removed, cleared, or already retried by hand in the meantime.
+      if (!p || p.status !== 'error' || !p.waiting) return;
+      const file = p.handle ? await freshFile(p.handle) : p.file;
+      if (!file) {
+        // The handle no longer finds the file (deleted or moved): stop waiting.
+        setPhotos((prev) => prev.map((x) => (x.id === id ? { ...x, waiting: false } : x)));
+        return;
+      }
+      const again: ClientPhoto = { ...p, file, status: 'pending', error: null, waiting: false };
+      photosRef.current = photosRef.current.map((x) => (x.id === id ? again : x));
+      setPhotos((prev) => prev.map((x) => (x.id === id ? again : x)));
+      processingQueue.current.push(again);
+      pumpPrefetch();
       processNext();
-    }
-  }, [photos, processNext, pumpPrefetch]);
+    }, delay);
+    retryTimers.current.add(timer);
+  }, [processNext, pumpPrefetch]);
+  useEffect(() => {
+    scheduleUnreadableRetry.current = scheduleRetryImpl;
+  }, [scheduleRetryImpl]);
+
+  useEffect(() => {
+    const timers = retryTimers.current;
+    return () => {
+      timers.forEach((tm) => clearTimeout(tm));
+      timers.clear();
+    };
+  }, []);
 
   const removePhoto = useCallback((id: string) => {
     setPhotos((prev) => {
@@ -598,6 +693,8 @@ export function useUpload({ maxPhotos, locale }: UseUploadOptions): UseUploadRet
     setPhotos([]);
     processingQueue.current = [];
     prefetched.current.clear();
+    retryTimers.current.forEach((tm) => clearTimeout(tm));
+    retryTimers.current.clear();
     acceptedCount.current = 0;
     seenKeys.current.clear();
     setError(null);

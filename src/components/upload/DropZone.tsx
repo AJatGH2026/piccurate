@@ -4,9 +4,10 @@ import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from '
 import { useTranslations, useLocale } from 'next-intl';
 import { mark, msSince, trackEv } from '@/lib/events-client';
 import { formatEtaDuration } from '@/utils/eta';
+import { canUseFileHandles, handlesFromDrop, pickFilesWithHandles } from '@/utils/fileHandles';
 
 interface DropZoneProps {
-  onFiles: (files: FileList | File[]) => void;
+  onFiles: (files: FileList | File[], handles?: (FileSystemFileHandle | null)[]) => void;
   maxPhotos: number;
   disabled?: boolean;
 }
@@ -89,9 +90,21 @@ export function DropZone({ onFiles, maxPhotos, disabled = false }: DropZoneProps
       e.preventDefault();
       setIsDragging(false);
       if (disabled) return;
-      if (e.dataTransfer.files.length > 0) {
-        onFiles(e.dataTransfer.files);
+      // Copied now: the data transfer is emptied once this handler returns.
+      const plain = Array.from(e.dataTransfer.files);
+      if (plain.length === 0) return;
+      // Chrome/Edge: file handles, so a file that cannot be read can be re-read
+      // later as it is on disk then (utils/fileHandles.ts). Anything unexpected
+      // — a folder in the drop, a handle missing — falls back to the plain
+      // files, exactly as before.
+      const withHandles = handlesFromDrop(e.dataTransfer);
+      if (!withHandles) {
+        onFiles(plain);
+        return;
       }
+      withHandles
+        .then((r) => (r.files.length === plain.length ? onFiles(r.files, r.handles) : onFiles(plain)))
+        .catch(() => onFiles(plain));
     },
     [onFiles, disabled]
   );
@@ -102,8 +115,20 @@ export function DropZone({ onFiles, maxPhotos, disabled = false }: DropZoneProps
   const openPicker = useCallback(() => {
     setHintOpen(false);
     setPickerPending(true);
+    // Chrome/Edge on a computer: the same OS dialog, but it hands back file
+    // handles as well (utils/fileHandles.ts, 2026-12-12). Everywhere else, and
+    // if that dialog fails unexpectedly, the plain <input type="file">.
+    if (canUseFileHandles()) {
+      pickFilesWithHandles()
+        .then((r) => {
+          setPickerPending(false);
+          if (r && r.files.length > 0) onFiles(r.files, r.handles);
+        })
+        .catch(() => inputRef.current?.click());
+      return;
+    }
     inputRef.current?.click();
-  }, []);
+  }, [onFiles]);
 
   const handleClick = useCallback(() => {
     if (disabled || hintOpen) return;
